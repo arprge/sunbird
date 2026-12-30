@@ -1,6 +1,7 @@
 use std::{
    cell::RefCell,
    collections::HashSet,
+   fmt::Write as _,
 };
 
 use sunbird::plugin::{
@@ -8,6 +9,7 @@ use sunbird::plugin::{
       Write,
       WriteMethod,
       send,
+      send_as,
    },
    gateway::{
       Filter,
@@ -25,17 +27,26 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   settings::{
+      Kind,
+      Spec,
+      Value as SettingValue,
+      define,
+   },
    stores::{
       Cell,
       sql,
    },
    types::Platform,
+   ui::toast,
 };
 use sunbird_sdk::Event;
 
 // Only guilds joined within this window of the local clock count as newly
 // joined.
 const RECENT_JOIN_MS: u64 = 120_000;
+const BULK_CHUNK_SIZE: usize = 50;
+const KEY_APPLY_EXISTING: &str = "applyExisting";
 
 #[derive(Clone, Copy, sunbird_sdk::Choice)]
 enum MessageNotifications {
@@ -133,6 +144,107 @@ struct GuildSettingsPatch {
    message_notifications: Option<u8>,
 }
 
+#[derive(sunbird_sdk::ToJson)]
+struct BulkGuildSettingsPatch {
+   #[json(skip_if_none)]
+   muted:                 Option<bool>,
+   #[json(skip_if_none)]
+   suppress_everyone:     Option<bool>,
+   #[json(skip_if_none)]
+   suppress_roles:        Option<bool>,
+   #[json(skip_if_none)]
+   mute_scheduled_events: Option<bool>,
+   #[json(skip_if_none)]
+   notify_highlights:     Option<u8>,
+   #[json(skip_if_none)]
+   hide_muted_channels:   Option<bool>,
+   #[json(skip_if_none)]
+   message_notifications: Option<u8>,
+}
+
+impl BulkGuildSettingsPatch {
+   fn from_options(options: &Options) -> Option<Self> {
+      let message_notifications = options.messages.api_value();
+      if !options.guild
+         && !options.everyone
+         && !options.role
+         && !options.highlights
+         && !options.events
+         && !options.hide_muted_channels
+         && message_notifications.is_none()
+      {
+         return None;
+      }
+      Some(Self {
+         muted: options.guild.then_some(true),
+         suppress_everyone: options.everyone.then_some(true),
+         suppress_roles: options.role.then_some(true),
+         mute_scheduled_events: options.events.then_some(true),
+         // Discord highlight levels: 1 = disabled, 0 = default.
+         notify_highlights: options.highlights.then_some(1),
+         hide_muted_channels: options.hide_muted_channels.then_some(true),
+         message_notifications,
+      })
+   }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ApplyButton {
+   #[default]
+   Idle,
+   Confirm(usize),
+   Running,
+}
+
+const fn server_noun(count: usize) -> &'static str {
+   if count == 1 { "server" } else { "servers" }
+}
+
+fn define_settings(button: ApplyButton) {
+   let title = match button {
+      ApplyButton::Idle => "Apply to existing servers".to_owned(),
+      ApplyButton::Confirm(count) => {
+         format!("Press again to apply to {count} {}", server_noun(count))
+      },
+      ApplyButton::Running => "Applying to existing servers...".to_owned(),
+   };
+   let mut specs = Options::specs().to_vec();
+   specs.push(Spec {
+      key: KEY_APPLY_EXISTING.to_owned(),
+      title,
+      description: Some(
+         "Applies only the enabled options above to all existing servers".to_owned(),
+      ),
+      kind: Kind::Button(None),
+   });
+   define(&specs);
+}
+
+fn set_apply_button(next: ApplyButton) {
+   let changed = STATE.with_borrow_mut(|state| {
+      let changed = state.apply_button != next;
+      state.apply_button = next;
+      changed
+   });
+   if changed {
+      define_settings(next);
+   }
+}
+
+fn disarm_apply_button() {
+   let disarmed = STATE.with_borrow_mut(|state| {
+      if matches!(state.apply_button, ApplyButton::Confirm(_)) {
+         state.apply_button = ApplyButton::Idle;
+         true
+      } else {
+         false
+      }
+   });
+   if disarmed {
+      define_settings(ApplyButton::Idle);
+   }
+}
+
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
    Ready,
@@ -146,6 +258,7 @@ struct State {
    ready_subscribed: bool,
    known_guilds:     HashSet<u64>,
    in_flight:        HashSet<u64>,
+   apply_button:     ApplyButton,
 }
 
 thread_local! {
@@ -183,23 +296,28 @@ fn guild_owner(guild: &Json) -> Option<u64> {
       .filter(|&owner| owner != 0)
 }
 
-async fn seed_known_guilds_from_cache() {
+async fn load_cached_guild_ids() -> Vec<u64> {
    let rows = match sql("SELECT k FROM guilds".to_owned(), Vec::new()).await {
       Ok(rows) => rows,
       Err(err) => {
          write(Level::Warn, &format!("could not read guilds cache: {err}"));
-         return;
+         return Vec::new();
       },
    };
    let Some(col) = rows.columns.iter().position(|name| name == "k") else {
-      return;
+      return Vec::new();
    };
+   rows
+      .rows
+      .iter()
+      .filter_map(|row| row.get(col).and_then(cell_guild_id))
+      .collect::<Vec<_>>()
+}
+
+async fn seed_known_guilds_from_cache() {
+   let ids = load_cached_guild_ids().await;
    STATE.with_borrow_mut(|state| {
-      for row in &rows.rows {
-         if let Some(id) = row.get(col).and_then(cell_guild_id) {
-            state.known_guilds.insert(id);
-         }
-      }
+      state.known_guilds.extend(ids);
    });
 }
 
@@ -399,18 +517,112 @@ async fn apply_guild_settings(guild_id: u64, expected_account: Option<u64>) -> b
    }
 }
 
+fn build_bulk_body(guild_ids: &[u64], patch_json: &str) -> String {
+   let mut body = String::from("{\"guilds\":{");
+   for (idx, guild_id) in guild_ids.iter().enumerate() {
+      if idx > 0 {
+         body.push(',');
+      }
+      let _ = write!(body, "\"{guild_id}\":{patch_json}");
+   }
+   body.push_str("}}");
+   body
+}
+
+async fn handle_apply_existing_press() {
+   let prior = STATE.with_borrow(|state| state.apply_button);
+   if prior == ApplyButton::Running {
+      return;
+   }
+
+   let options = Options::load();
+   let Some(patch) = BulkGuildSettingsPatch::from_options(&options) else {
+      set_apply_button(ApplyButton::Idle);
+      toast("No options enabled to apply");
+      return;
+   };
+
+   if matches!(prior, ApplyButton::Confirm(_)) {
+      // Transition to Running before any await so rapid taps cannot overlap.
+      set_apply_button(ApplyButton::Running);
+   }
+
+   let expected_account = current_user().or_else(|| STATE.with_borrow(|state| state.self_id));
+   let cached = load_cached_guild_ids().await;
+   let mut targets = STATE.with_borrow_mut(|state| {
+      state.known_guilds.extend(&cached);
+      state.known_guilds.iter().copied().collect::<Vec<_>>()
+   });
+   targets.sort_unstable();
+   if targets.is_empty() {
+      set_apply_button(ApplyButton::Idle);
+      toast("No servers to update");
+      return;
+   }
+
+   if prior == ApplyButton::Idle {
+      if STATE.with_borrow(|state| state.apply_button == ApplyButton::Idle) {
+         set_apply_button(ApplyButton::Confirm(targets.len()));
+      }
+      return;
+   }
+
+   let patch_json = patch.to_json();
+   let mut applied = 0usize;
+   let mut failure: Option<String> = None;
+
+   for chunk in targets.chunks(BULK_CHUNK_SIZE) {
+      let request = Write {
+         method: WriteMethod::Patch,
+         path:   "/users/@me/guilds/settings".to_owned(),
+         body:   Some(build_bulk_body(chunk, &patch_json)),
+      };
+      let response = match (expected_account, current_user()) {
+         (Some(expected), Some(active)) if expected != active => {
+            Err(sunbird::plugin::discord::RequestError::NoSessionYet)
+         },
+         (_, Some(active)) => send_as(active, request).await,
+         (_, None) => send(request).await,
+      };
+      let err = match response {
+         Ok(res) if (200..300).contains(&res.status) => {
+            applied += chunk.len();
+            continue;
+         },
+         Ok(res) => format!("HTTP {}", res.status),
+         Err(err) => err.name().to_owned(),
+      };
+      write(Level::Warn, &format!("bulk guild settings failed: {err}"));
+      failure = Some(err);
+      break;
+   }
+
+   set_apply_button(ApplyButton::Idle);
+   let message = match failure {
+      Some(err) if applied > 0 => {
+         format!(
+            "Applied to {applied} {}, stopped on error ({err})",
+            server_noun(applied)
+         )
+      },
+      Some(err) => format!("Failed to apply settings ({err})"),
+      None => format!("Applied settings to {applied} {}", server_noun(applied)),
+   };
+   toast(&message);
+}
+
 struct NewGuildSettings;
 
 #[sunbird_sdk::plugin(
    tags: Hook,
-   settings: Options,
    grants: [gateway, discord_write],
-   description: "Automatically applies mute and notification settings when joining new servers",
-   version: "0.1.0",
+   description: "Applies mute and notification settings to new servers, or in bulk to existing servers",
+   version: "0.2.0",
    author: "RedBoardDev",
 )]
 impl Plugin for NewGuildSettings {
    async fn init() -> Result<(), String> {
+      define_settings(ApplyButton::Idle);
       STATE.with_borrow_mut(|state| {
          state.self_id = current_user();
       });
@@ -445,6 +657,26 @@ impl Plugin for NewGuildSettings {
       )?);
       SUBSCRIPTIONS.set(hooks);
       Ok(())
+   }
+
+   async fn setting_changed(_key: String, _value: SettingValue) {
+      disarm_apply_button();
+   }
+
+   async fn setting_pressed(key: String) {
+      if key == KEY_APPLY_EXISTING {
+         handle_apply_existing_press().await;
+      }
+   }
+
+   async fn account_switched(user: u64) {
+      STATE.with_borrow_mut(|state| {
+         state.self_id = Some(user);
+         state.known_guilds.clear();
+         state.in_flight.clear();
+      });
+      disarm_apply_button();
+      seed_known_guilds_from_cache().await;
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
